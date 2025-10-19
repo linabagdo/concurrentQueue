@@ -1,0 +1,190 @@
+#include <iostream>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <pcapplusplus/PcapFileDevice.h>
+#include "concurrentqueue.h" // Библиотека moodycamel
+
+const size_t BUFFER_SIZE = 100;
+std::string in_file = "test.pcap";
+std::string out_file = "test_.pcap";
+
+// Очереди из moodycamel - не требуют мьютексов
+moodycamel::ConcurrentQueue<pcpp::RawPacket*> freeQueue;
+moodycamel::ConcurrentQueue<pcpp::RawPacket*> filledQueue;
+
+// Атомарные флаги для управления потоками
+std::atomic<bool> producer_done{false};
+std::atomic<bool> consumer_done{false};
+std::atomic<bool> read_timeout{false};
+
+// Таймаут для чтения пакетов (в миллисекундах)
+const std::chrono::milliseconds READ_TIMEOUT(100);
+
+void Read() {
+    pcpp::PcapFileReaderDevice reader(in_file);
+    if (!reader.open()) {
+        std::cerr << "Ошибка открытия файла для чтения: " << in_file << std::endl;
+        producer_done = true;
+        return;
+    }
+
+    pcpp::RawPacket packet;
+    int total_packets = 0;
+    int consecutive_timeouts = 0;
+    const int MAX_CONSECUTIVE_TIMEOUTS = 10; // Максимум 10 таймаутов подряд
+
+    std::cout << "Чтение пакетов из файла..." << std::endl;
+
+    while (!producer_done) {
+        // Пытаемся прочитать пакет
+        if (reader.getNextPacket(packet)) {
+            consecutive_timeouts = 0; // Сброс счетчика таймаутов при успешном чтении
+            
+            total_packets++;
+            std::cout << "Прочитан пакет " << total_packets 
+                      << " с LLT: " << packet.getRawPacketLinkLayerType() << std::endl;
+
+            // Получаем свободный пакет из очереди
+            pcpp::RawPacket* freePacket = nullptr;
+            if (!freeQueue.try_dequeue(freePacket)) {
+                // Если нет свободных пакетов, ждем немного и пробуем снова
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+
+            // Копируем данные пакета
+            *freePacket = packet;
+
+            // Помещаем пакет в очередь для обработки
+            while (!filledQueue.enqueue(freePacket)) {
+                // Если очередь заполнена, ждем и пробуем снова
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } else {
+            // Не удалось прочитать пакет - возможен конец файла или ошибка
+            consecutive_timeouts++;
+            
+            if (consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS) {
+                std::cout << "Достигнут предел таймаутов. Завершение чтения." << std::endl;
+                read_timeout = true;
+                break;
+            }
+            
+            // Ждем перед следующей попыткой
+            std::this_thread::sleep_for(READ_TIMEOUT);
+        }
+    }
+
+    reader.close();
+    producer_done = true;
+    std::cout << "Поток чтения завершен. Прочитано пакетов: " << total_packets << std::endl;
+}
+
+void Write() {
+    pcpp::PcapFileReaderDevice reader_for_type(in_file);
+    if (!reader_for_type.open()) {
+        std::cerr << "Ошибка определения типа ссылочного уровня" << std::endl;
+        consumer_done = true;
+        return;
+    }
+    
+    auto link_type = reader_for_type.getLinkLayerType();
+    reader_for_type.close();
+
+    pcpp::PcapFileWriterDevice writer(out_file, link_type, false);
+    if (!writer.open()) {
+        std::cerr << "Ошибка открытия файла для записи: " << out_file << std::endl;
+        consumer_done = true;
+        return;
+    }
+
+    int written_packets = 0;
+    int empty_cycles = 0;
+    const int MAX_EMPTY_CYCLES = 50; // Максимум 50 пустых циклов перед завершением
+
+    std::cout << "Запись пакетов в файл..." << std::endl;
+
+    while (!consumer_done) {
+        pcpp::RawPacket* packet = nullptr;
+        
+        // Пытаемся получить пакет из очереди
+        if (filledQueue.try_dequeue(packet)) {
+            empty_cycles = 0; // Сброс счетчика пустых циклов
+            
+            if (packet != nullptr) {
+                written_packets++;
+                writer.writePacket(*packet);
+                
+                // Возвращаем пакет в пул свободных
+                while (!freeQueue.enqueue(packet)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        } else {
+            // Очередь пуста
+            empty_cycles++;
+            
+            // Проверяем условия завершения
+            if (producer_done && filledQueue.size_approx() == 0) {
+                std::cout << "Производитель завершил работу и очередь пуста." << std::endl;
+                break;
+            }
+            
+            if (empty_cycles >= MAX_EMPTY_CYCLES) {
+                std::cout << "Достигнут предел пустых циклов." << std::endl;
+                if (producer_done || read_timeout) {
+                    break;
+                }
+            }
+            
+            // Ждем перед следующей попыткой
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    writer.close();
+    consumer_done = true;
+    std::cout << "Поток записи завершен. Записано пакетов: " << written_packets << std::endl;
+}
+
+// Функция для безопасного завершения работы
+void shutdown() {
+    std::cout << "Завершение работы..." << std::endl;
+    producer_done = true;
+    consumer_done = true;
+    
+    // Даем потокам время на завершение
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+int main() {
+    // Инициализация пула пакетов
+    auto* packet_pool = new pcpp::RawPacket[BUFFER_SIZE];
+    
+    for (size_t i = 0; i < BUFFER_SIZE; i++) {
+        while (!freeQueue.enqueue(&packet_pool[i])) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    std::cout << "Инициализировано " << BUFFER_SIZE << " слотов для пакетов" << std::endl;
+
+    // Обработка сигналов для graceful shutdown
+    signal(SIGINT, [](int) { shutdown(); });
+    signal(SIGTERM, [](int) { shutdown(); });
+
+    // Запуск потоков
+    std::thread readThread(Read);
+    std::thread writeThread(Write);
+
+    // Ожидание завершения потоков
+    readThread.join();
+    writeThread.join();
+
+    // Очистка ресурсов
+    delete[] packet_pool;
+
+    std::cout << "Программа завершена." << std::endl;
+    return 0;
+}

@@ -1,0 +1,299 @@
+#include <iostream>
+#include <conditional_variable>
+#include <pcapplusplus/PcapFileDevice.h>
+#include <queue>
+#include <thread>
+#include <mutex>
+#include <pcapplusplus/Packet.h>
+
+const size_t cont_size = 10;
+pcpp::RawPacket packets[cont_size];
+pcpp::RawPacket packet;
+std::queue<pcpp::RawPacket*> freeQueue;
+std::queue<pcpp::RawPacket*> filledQueue;
+std::mutex mtxFree, mtxFilled;
+std::conditional_variable cvFree,cvFilled;
+std::string in_file = "test.pcap";
+std::string out_file = "test_.pcap";
+pcpp::PcapFileReaderDevice reader(in_file);
+pcpp::PcapFileReaderDevice reader1(in_file);
+pcpp::LinkLayerType link_type;
+bool producer_done = false;
+int n = 0;
+
+
+
+void Read() {  
+    pcpp::RawPacket packet;
+    int total_packets = 0;  
+    while (reader.getNextPacket(packet)) {
+        total_packets++;
+        std::cout << "Read packet " << total_packets << " with LLT: " << packet.getRawPacketLinkLayerType() << std::endl;
+        
+        pcpp::RawPacket* p = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mtxFree);
+            cvFree.wait(lock, [] { return !freeQueue.empty(); });
+            p = freeQueue.front();
+            freeQueue.pop();
+        }
+        
+        *p = packet;          
+                
+        {
+            std::lock_guard<std::mutex> lock(mtxFilled);
+            filledQueue.push(p);
+        }
+        cvFilled.notify_one();
+    }
+    
+    {
+        std::lock_guard<std::mutex>lock(mtxFilled);
+	producer_done = true;
+
+    } 
+    filled.notify_all();
+    std::cout << "Поток 1 (Read) завершен. Прочитано пакетов: " << total_packets << std::endl;
+}
+
+void Write() {  
+	link_type = reader.getLinkLayerType();
+	pcpp::PcapFileWriterDevice(out_file, link_type, false);
+	writer.open();
+	while (true) {
+            pcpp::RawPacket *p = nullptr;
+	    {
+                std::unique_lock<std::mutex>lock(mtxFilled);
+		cvFilled.wait(lock, [&]{return !filledQueue.empty()||producer_done;});
+		if (producer_done && filledQueue.empty()) {
+		    break;
+		}
+		if (!filledQueue.empty()) {
+		    p = filledQueue.front();
+		    filledQuue.pop();
+		}
+		else {
+		    continue;
+		}
+	    }
+		        
+            if (p != nullptr) {
+                n++;
+	        writer.writePacket(*p);
+		if (p!=nullptr) {
+		    n++;
+		}
+            }
+	{
+	    std::lock_guard<std::mutex>lock(mtxFree);
+	    freeQueue.push(p);
+	}
+	cvFree.notify_one();
+    }
+    std::cout << "Поток 2 завершен" << std::endl;
+}
+
+int main() {
+    for (size_t i = 0; i<cont_size; i++) {
+	freeQueue.push(&packet);
+    }    
+    reader.open();
+    //int input_link_type = reader.getFileHeader()->linkType;
+    std::thread readThread(Read);
+    std::thread writeThread(write);
+    readThread.join();
+    writeThread.join();
+    reader.close();
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#include <iostream>
+#include <condition_variable>  // Исправлено
+#include <pcapplusplus/PcapFileDevice.h>
+#include <pcapplusplus/PcapLiveDevice.h>  // Для live захвата
+#include <pcapplusplus/PcapLiveDeviceList.h>  // Для списка устройств
+#include <queue>
+#include <thread>
+#include <mutex>
+#include <atomic>  // Для stop_flag
+
+const size_t cont_size = 100;  // Увеличил буфер для live (было 10 — мало для трафика)
+pcpp::RawPacket packets[cont_size];  // Буфер слотов
+std::queue<pcpp::RawPacket*> freeQueue;
+std::queue<pcpp::RawPacket*> filledQueue;
+std::mutex mtxFree, mtxFilled;
+std::condition_variable cvFree, cvFilled;  // Исправлено
+std::string in_file = "";  // Не используется (live)
+std::string out_file = "live_capture.pcap";  // Выходной файл
+pcpp::PcapLiveDevice* dev = nullptr;  // Live устройство (producer)
+pcpp::PcapFileWriterDevice writer;  // Глобальный writer (consumer)
+pcpp::LinkLayerType link_type;  // LLT от dev
+std::atomic<bool> stop_producer{false};  // Флаг остановки (для live, вместо producer_done)
+bool consumer_done = false;  // Флаг для consumer (producer сигнализирует конец)
+int n = 0;  // Счётчик записанных
+
+void Read() {  // Producer: Live захват
+    pcpp::RawPacket packet;  // Локальный для receive
+    int total_packets = 0;
+    const int max_packets = 1000;  // Для теста: остановить после 1000 пакетов (уберите для бесконечного)
+    
+    std::cout << "Producer: Начинаю live захват на " << dev->getName() << std::endl;
+    
+    while (!stop_producer && total_packets < max_packets) {  // Цикл до stop или лимита
+        int res = dev->receivePacket(packet, 100);  // Blocking receive с timeout 100ms
+        if (res == PCPP_SUCCESS) {  // 1 пакет получен
+            total_packets++;
+            std::cout << "Read live packet " << total_packets << " with LLT: " << packet.getRawPacketLinkLayerType() << std::endl;
+            
+            pcpp::RawPacket* p = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(mtxFree);
+                cvFree.wait(lock, [] { return !freeQueue.empty(); });
+                p = freeQueue.front();
+                freeQueue.pop();
+            }
+            
+            // Deep copy для безопасности (включая LLT и data)
+            p->copyDataFromRawPacket(&packet);  // Лучше, чем *p = packet (полная копия)
+            
+            {
+                std::lock_guard<std::mutex> lock(mtxFilled);
+                filledQueue.push(p);
+            }
+            cvFilled.notify_one();
+        } else if (res == PCPP_TIMEOUT) {
+            // Timeout — норм, ждём трафик
+            continue;
+        } else {
+            std::cerr << "Ошибка receivePacket: " << res << std::endl;
+            break;
+        }
+    }
+    
+    // Сигнал конца (аналог producer_done)
+    {
+        std::lock_guard<std::mutex> lock(mtxFilled);
+        consumer_done = true;
+    }
+    cvFilled.notify_all();  // Просыпаем consumer для обработки остатка
+    
+    std::cout << "Поток 1 (Read) завершен. Захвачено пакетов: " << total_packets << std::endl;
+}
+
+void Write() {  // Consumer: Запись в файл (без изменений в логике)
+    std::cout << "Consumer: LLT = " << (int)link_type << std::endl;
+    
+    while (true) {
+        pcpp::RawPacket* p = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mtxFilled);
+            cvFilled.wait(lock, [&] { return !filledQueue.empty() || consumer_done; });
+            
+            if (consumer_done && filledQueue.empty()) {
+                break;  // Graceful exit
+            }
+            
+            if (!filledQueue.empty()) {
+                p = filledQueue.front();
+                filledQueue.pop();  // Исправлено
+            } else {
+                continue;
+            }
+        }
+        
+        if (p != nullptr) {
+            n++;
+            bool success = writer.writePacket(*p);
+            if (!success) {
+                std::cerr << "Ошибка записи пакета " << n << std::endl;
+            }
+            
+            {
+                std::lock_guard<std::mutex> lock(mtxFree);
+                freeQueue.push(p);
+            }
+            cvFree.notify_one();
+        }
+    }
+    std::cout << "Поток 2 (Write) завершен. Записано пакетов: " << n << std::endl;
+}
+
+int main() {
+    // Инициализация буфера: push указатели на разные слоты (исправлено)
+    for (size_t i = 0; i < cont_size; i++) {
+        freeQueue.push(&packets[i]);  // &packets[i], не &packet!
+    }
+    
+    // Выбор live устройства (PcapPlusPlus)
+    PcapLiveDeviceList& devList = PcapLiveDeviceList::getInstance();
+    if (devList.getNumOfDevices() == 0) {
+        std::cerr << "Нет доступных live устройств!" << std::endl;
+        return 1;
+    }
+    
+    // Вывод списка устройств (выберите нужное, e.g., по имени)
+    std::cout << "Доступные интерфейсы:" << std::endl;
+    for (unsigned int i = 0; i < devList.getNumOfDevices(); i++) {
+        PcapLiveDevice* tempDev = devList.getPcapLiveDeviceByIndex(i);
+        std::cout << i << ": " << tempDev->getName() << " (" << tempDev->getDesc() << ")" << std::endl;
+    }
+    
+    // Hardcode: Возьмём первое устройство (измените на нужное, e.g., devList.getPcapLiveDeviceByName("eth0"))
+    dev = devList.getPcapLiveDeviceByIndex(0);  // Или getPcapLiveDeviceByName("eth0")
+    if (dev == nullptr) {
+        std::cerr << "Не удалось найти устройство!" << std::endl;
+        return 1;
+    }
+    
+    // Открытие live устройства
+    if (!dev->open()) {
+        std::cerr << "Ошибка открытия live устройства: " << dev->getErrbuf() << std::endl;
+        return 1;
+    }
+    
+    // Получить LLT от live dev
+    link_type = dev->getLinkLayerType();
+    std::cout << "LLT live устройства: " << (int)link_type << std::endl;
+    
+    // Открытие writer с LLT (append=false)
+    if (!writer.open(out_file, link_type, false)) {
+        std::cerr << "Ошибка открытия выходного файла!" << std::endl;
+        dev->close();
+        return 1;
+    }
+    
+    // Запуск потоков
+    std::thread readThread(Read);
+    std::thread writeThread(Write);  // Исправлено: Write
+    
+    // Ждём producer (для теста: он остановится после 1000 пакетов)
+    readThread.join();
+    
+    // Остановить producer, если не остановлен
+    stop_producer = true;
+    
+    // Ждём consumer
+    writeThread.join();
+    
+    // Закрытие
+    writer.close();
+    dev->close();
+    
+    std::cout << "Захват завершён. Файл: " << out_file << std::endl;
+    return 0;
+}
